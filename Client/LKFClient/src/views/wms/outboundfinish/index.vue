@@ -1,0 +1,566 @@
+<template>
+  <div class="outbound-finish-page">
+    <!--
+      查询区仍然复用项目里的 SearchForm：下面的 searchColumns 只定义“有哪些查询条件”，
+      SearchForm 会把用户输入统一转换成后端 GridPager 使用的 filterRuleList。
+    -->
+    <SearchForm
+      :columns="searchColumns"
+      :show-search="showSearch"
+      :loading="loading"
+      :dicts="dicts"
+      @search="handleSearch"
+      @reset="handleReset"
+    />
+
+    <el-card shadow="never" class="table-card">
+      <template #header>
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <el-button type="info" icon="Document" :disabled="!currentMaster" @click="openDetail">
+              详情
+            </el-button>
+            <el-button type="success" icon="Download" :loading="exporting" @click="handleExport">
+              导出
+            </el-button>
+          </div>
+
+          <div class="toolbar-right">
+            <el-button circle icon="Search" @click="showSearch = !showSearch" />
+            <el-button circle icon="Refresh" :loading="loading" @click="loadList" />
+          </div>
+        </div>
+      </template>
+
+      <!--
+        这里没有再用 Element Plus 的“展开行”，而是把一张主单下面的 details 明细直接铺平成多行。
+        这样页面看起来就像老系统报表：左侧主单字段合并，右侧 SKU/数量/库位按明细逐行显示。
+        合并规则在下面 script 里的 spanMethod，行数据来源在 flatRows。
+      -->
+      <el-table
+        v-loading="loading"
+        class="finish-flat-table"
+        :data="flatRows"
+        border
+        row-key="rowKey"
+        :span-method="spanMethod"
+        :row-class-name="getRowClassName"
+        @selection-change="handleSelectionChange"
+      >
+        <el-table-column type="selection" width="45" align="center" :selectable="isMasterSelectable" />
+        <el-table-column prop="displayIndex" label="编号" width="55" align="center" />
+        <el-table-column prop="sysOrderNo" label="订单号" width="220" align="center" />
+        <el-table-column prop="orderDate" label="日期" width="125" align="center">
+          <template #default="{ row }">
+            {{ formatDate(row.orderDate) }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="warehouseId" label="仓库" width="90" align="center">
+          <template #default="{ row }">
+            {{ getWarehouseText(row) }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="sku" label="SKU" min-width="210">
+          <template #default="{ row }">
+            <span v-if="row.isSummary" class="summary-cell">合计:{{ row.detailCount }}</span>
+            <span
+              v-else
+              :class="{ 'sku-link': isLocationWarehouse(row) }"
+              @click="handleSkuClick(row)"
+            >{{ row.detail?.sku || '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="qty" label="数量" width="90" align="right">
+          <template #default="{ row }">
+            <span :class="{ 'summary-cell': row.isSummary }">
+              {{ row.isSummary ? row.qtyTotal : row.detail?.qty ?? '' }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="location" label="库位" width="120" align="center">
+          <template #default="{ row }">
+            <span v-if="!row.isSummary">{{ row.detail?.location || '' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="realOutDate" label="出库日期" width="130" align="center">
+          <template #default="{ row }">
+            <span v-if="!row.isSummary">
+              {{ formatDate(row.detail?.realOutDate || row.outTime) }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="outType" label="类型" width="110" align="center">
+          <template #default="{ row }">
+            {{ getOutTypeText(row) }}
+          </template>
+        </el-table-column>
+        <el-table-column prop="checkUserName" label="审核人" width="110" align="center" />
+        <el-table-column prop="outUserName" label="出库人" width="110" align="center" />
+        <el-table-column prop="memo" label="备注" min-width="160" show-overflow-tooltip />
+      </el-table>
+
+      <pagination
+        v-show="total > 0"
+        v-model:page="queryParams.page"
+        v-model:limit="queryParams.rows"
+        :total="total"
+        @pagination="loadList"
+      />
+    </el-card>
+
+    <component
+      :is="detailDialog.component"
+      v-if="detailDialog.visible"
+      v-bind="detailDialog.props"
+      @close="closeDetailDialog"
+      @success="closeDetailDialog"
+    />
+  </div>
+</template>
+
+<script setup name="WmsOutboundFinish">
+import { computed, markRaw, onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import SearchForm from '@/components/Generic/SearchForm.vue'
+import codeAll from '@/api/code/code'
+import { loadDictData } from '@/utils/dicthelper'
+import { createApiModule } from '@/api/api-template'
+import { useReloadOnActivated } from '@/utils/useReloadOnActivated'
+
+// 当前页面访问后端接口的统一入口。
+// createApiModule 会按 controller 名字拼出 GetList、GetModel 等通用接口。
+// 变量名沿用之前的 apiOutboundFinish，不影响实际请求；真正决定访问哪个控制器的是 controller。
+const apiOutboundFinish = createApiModule({
+  controller: 'OutBoundFinish',
+})
+
+// 仓库下拉字典，后端只返回 warehouseId 时，用它把编号翻译成仓库名称。
+const warehouses = ref([])
+
+// 出库类型字典，主表 outType 字段显示时用它转成中文名称。
+const outtypes = ref([])
+
+// 表格加载状态；查询、翻页、刷新时置为 true，避免用户误以为页面卡住。
+const loading = ref(true)
+
+// 导出按钮加载状态；导出 xlsx 是异步加载依赖，单独控制按钮 loading。
+const exporting = ref(false)
+
+// 是否显示查询条件区域，右上角放大镜按钮会切换这个值。
+const showSearch = ref(true)
+
+// 后端分页参数，对应后端 GridPager。
+// page/rows 是主单分页，不是 SKU 明细分页；一张主单有多条 SKU 时，前端铺平后实际显示行数会更多。
+// filterRuleList 由 SearchForm 生成，后端根据字段名、操作符和输入值拼查询条件。
+const queryParams = ref({
+  page: 1,
+  rows: 10,
+  filterRuleList: [],
+  sort: '',
+  order: '',
+})
+const reloadCurrentPage = () => {
+  queryParams.value.page = 1
+  // SearchForm 的筛选条件已经保存在 filterRuleList，顶部标签切回时按当前条件重新查询。
+  loadList()
+}
+const { markLoaded } = useReloadOnActivated(reloadCurrentPage)
+
+// 后端返回的主单总数，用于分页组件显示总条数。
+const total = ref(0)
+
+// 主单列表。每个主单会额外挂上 details，用来生成图2那种多行明细。
+const masterRows = ref([])
+
+// 表格勾选的主单。明细被铺平成多行后，只允许勾选每个主单的第一行，避免重复选中同一张单。
+const selectedMasters = ref([])
+
+// 详情弹窗状态。组件用动态 import 加载，保持和原来的“详情”弹窗一致。
+const detailDialog = reactive({
+  visible: false,
+  component: null,
+  props: {},
+})
+
+// 查询字段配置。SearchForm 会根据这些配置生成输入框、日期范围、下拉框。
+const searchColumns = computed(() => [
+  { label: '订单号', prop: 'sysOrderNo', component: 'input', op: 'contains', width: '180px' },
+  { label: '仓库', prop: 'warehouseId', component: 'select', dict: 'warehouse', op: 'equal', width: '180px' },
+  { label: 'SKU', prop: 'skuList', component: 'input', op: 'contains', width: '200px' },
+  { label: '单据日期', prop: 'orderDate', component: 'daterange', op: 'between', width: '240px' },
+  { label: '类型', prop: 'outType', component: 'select', dict: 'outtype', op: 'equal', width: '160px' },
+  { label: '审核日期', prop: 'checkTime', component: 'daterange', op: 'between', width: '240px' },
+  { label: '审核人', prop: 'checkUserName', component: 'input', op: 'contains', width: '160px' },
+  { label: '出库日期', prop: 'outTime', component: 'daterange', op: 'between', width: '240px' },
+  { label: '出库人', prop: 'outUserName', component: 'input', op: 'contains', width: '160px' },
+  { label: '备注', prop: 'memo', component: 'input', op: 'contains', width: '200px' },
+])
+
+// SearchForm 的下拉数据统一从这里传入，key 要和 searchColumns 里的 dict 对应。
+const dicts = computed(() => ({
+  warehouse: warehouses.value,
+  outtype: outtypes.value,
+}))
+
+// 当前选中的主单。详情按钮只打开第一张被选中的单据。
+const currentMaster = computed(() => selectedMasters.value[0] || null)
+
+// 合并单元格的主表字段。这里面的字段只在每张单的第一条明细行显示，其余明细行合并隐藏。
+const mergedMasterProps = new Set([
+  'displayIndex',
+  'sysOrderNo',
+  'orderDate',
+  'warehouseId',
+  'outType',
+  'checkUserName',
+  'outUserName',
+  'status',
+  'enable',
+  'memo',
+])
+
+// 把后端返回的“主单 + details 数组”转换成表格真正渲染的行。
+// 例如 1 张单有 3 条 SKU，这里会生成 3 条明细行 + 1 条合计行。
+// groupRowCount 告诉 spanMethod 这一组一共有几行，方便把编号、日期、仓库等主单字段纵向合并。
+const flatRows = computed(() => {
+  return masterRows.value.flatMap((master, masterIndex) => {
+    // 后端如果没有返回 details，也补一条空明细，保证主单至少能显示一行。
+    const details = Array.isArray(master.details) && master.details.length > 0 ? master.details : [{}]
+    // detailCount 是“SKU 明细条数”，显示在合计:n 里；qtyTotal 是数量合计。
+    const detailCount = Array.isArray(master.details) ? master.details.length : 0
+    const qtyTotal = details.reduce((sum, detail) => sum + Number(detail?.qty || 0), 0)
+    // 明细行数量 + 1 条合计行，就是主单字段需要合并的总行数。
+    const totalGroupRows = details.length + 1
+
+    // 每一条 SKU 明细都复制一份主单字段，表格合并时仍然能读到仓库、日期、状态等信息。
+    const detailRows = details.map((detail, detailIndex) => ({
+      ...master,
+      detail,
+      detailIndex,
+      groupRowCount: totalGroupRows,
+      isFirstDetail: detailIndex === 0,
+      isSummary: false,
+      detailCount,
+      qtyTotal,
+      displayIndex: (queryParams.value.page - 1) * queryParams.value.rows + masterIndex + 1,
+      rowKey: `${master.id || masterIndex}-${detail.id || detailIndex}`,
+    }))
+
+    return [
+      ...detailRows,
+      // 每张主单最后追加一条合计行，只显示合计:n 和数量合计，样式也只给这一行加。
+      {
+        ...master,
+        detail: {},
+        detailIndex: details.length,
+        groupRowCount: totalGroupRows,
+        isFirstDetail: false,
+        isSummary: true,
+        detailCount,
+        qtyTotal,
+        displayIndex: (queryParams.value.page - 1) * queryParams.value.rows + masterIndex + 1,
+        rowKey: `${master.id || masterIndex}-summary`,
+      },
+    ]
+  })
+})
+
+// 页面初始化时先加载字典，再加载列表；这样首屏仓库、类型能直接显示中文。
+onMounted(async () => {
+  try {
+    await loadDicts()
+    await loadList()
+  } finally {
+    markLoaded()
+  }
+})
+
+// 加载仓库和出库类型字典。这里失败不阻断列表显示，只是对应字段会退回显示原始值。
+const loadDicts = async () => {
+  const [warehouseData, outtypeData] = await Promise.all([
+    loadDictData(codeAll.getCodeWarehouse, (data) =>
+      data.map((item) => ({
+        value: item.id,
+        label: item.name,
+        isLocation: item.isLocation,
+      }))
+    ).catch(() => []),
+    loadDictData(() => codeAll.getDicListByType('8'), (data) =>
+      data.map((item) => ({
+        value: item.value,
+        label: item.name,
+      }))
+    ).catch(() => []),
+  ])
+
+  warehouses.value = warehouseData
+  outtypes.value = outtypeData
+}
+
+// 加载主单列表。新后端会直接带 details；保留旧接口兜底，避免前后端没同时发布时页面报错。
+const loadList = async () => {
+  loading.value = true
+  selectedMasters.value = []
+
+  try {
+    const response = await apiOutboundFinish.getList({
+      page: queryParams.value.page,
+      rows: queryParams.value.rows,
+      filterRuleList: queryParams.value.filterRuleList,
+      sort: queryParams.value.sort,
+      order: queryParams.value.order,
+    })
+
+    const result = response?.data || {}
+    const rows = result.rows || []
+    total.value = result.total || 0
+
+    const rowsWithDetails = await Promise.all(
+      rows.map(async (row) => {
+        // 后端现在会在 GetList 里直接带出 details，前端优先使用它，避免每行再请求一次详情接口。
+        // 如果部署时后端还没更新，这里保留 fetchDetails 作为兼容兜底，不会影响旧接口运行。
+        const details = Array.isArray(row.details) ? row.details : await fetchDetails(row.id)
+        return {
+          ...row,
+          details,
+        }
+      })
+    )
+
+    masterRows.value = rowsWithDetails
+  } catch (error) {
+    console.error('加载已出库列表失败:', error)
+    ElMessage.error('加载已出库列表失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+// 按主单 id 获取明细。单张明细加载失败时返回空数组，避免整个列表因为一张单失败而白屏。
+const fetchDetails = async (id) => {
+  if (!id) {
+    return []
+  }
+
+  try {
+    const response = await apiOutboundFinish.getModelById(id)
+    return response?.data?.details || []
+  } catch (error) {
+    console.error(`加载出库明细失败，单据ID：${id}`, error)
+    return []
+  }
+}
+
+// SearchForm 点击查询时会给出 filterRuleList；这里重置到第一页重新取数。
+const handleSearch = (filterRules) => {
+  queryParams.value.page = 1
+  queryParams.value.filterRuleList = filterRules || []
+  loadList()
+}
+
+// 清空查询条件后重新查第一页。
+const handleReset = () => {
+  queryParams.value.page = 1
+  queryParams.value.filterRuleList = []
+  loadList()
+}
+
+// 只允许每张主单的第一条铺平行被勾选，避免一个主单多条明细导致选择重复。
+const isMasterSelectable = (row) => row.isFirstDetail
+
+// 勾选变化时按主单 id 去重，详情按钮和后续批量操作都只拿主单数据。
+const handleSelectionChange = (selection) => {
+  const map = new Map()
+  selection.forEach((row) => {
+    if (row.id && !map.has(row.id)) {
+      map.set(row.id, row)
+    }
+  })
+  selectedMasters.value = Array.from(map.values())
+}
+
+// Element Plus 表格合并方法。主表字段合并，SKU/数量/库位这些明细字段不合并。
+const spanMethod = ({ row, column }) => {
+  if (column.type === 'selection') {
+    return row.isFirstDetail ? [row.groupRowCount, 1] : [0, 0]
+  }
+
+  if (!mergedMasterProps.has(column.property)) {
+    return [1, 1]
+  }
+
+  return row.isFirstDetail ? [row.groupRowCount, 1] : [0, 0]
+}
+
+// 只给合计行增加样式类，普通 SKU 明细行不再跟随 el-table 的隔行变色。
+const getRowClassName = ({ row }) => {
+  return row.isSummary ? 'summary-row' : ''
+}
+
+// 打开原来的详情弹窗。这里动态加载组件，避免首屏一次性加载太多页面代码。
+// 打开详情弹窗。详情组件只读展示，不在当前列表页里直接修改数据。
+const openDetail = async () => {
+  if (!currentMaster.value) {
+    ElMessage.warning('请选择一条数据')
+    return
+  }
+
+  const module = await import('./components/detail.vue')
+  detailDialog.component = markRaw(module.default || module)
+  detailDialog.props = {
+    title: `出库单详情 - ${currentMaster.value.fph || currentMaster.value.id}`,
+    mode: 'detail',
+    show: true,
+    formData: currentMaster.value,
+  }
+  detailDialog.visible = true
+}
+
+// 已出库单据只有启用库位管理的仓库才允许从 SKU 点击进入详情。
+const isLocationWarehouse = (row) => {
+  // 只有仓库开启库位管理时，已出库列表才允许点 SKU 查看带库位的明细。
+  const warehouse = warehouses.value.find((item) => String(item.value) === String(row.warehouseId))
+  return warehouse?.isLocation === true
+}
+
+const openDetailByRow = async (row) => {
+  const module = await import('./components/detail.vue')
+  detailDialog.component = markRaw(module.default || module)
+  detailDialog.props = {
+    title: `出库单详情 - ${row.fph || row.id}`,
+    mode: 'detail',
+    show: true,
+    formData: row,
+  }
+  detailDialog.visible = true
+}
+
+const handleSkuClick = async (row) => {
+  // 普通仓库不需要库位流程，SKU 保持普通文本效果。
+  if (!isLocationWarehouse(row)) {
+    return
+  }
+  await openDetailByRow(row)
+}
+
+// 关闭详情弹窗，并清掉动态组件引用，防止下次打开时残留旧状态。
+const closeDetailDialog = () => {
+  detailDialog.visible = false
+  detailDialog.component = null
+  detailDialog.props = {}
+}
+
+// 导出当前查询页的铺平数据。主表字段只在第一条明细行写值，导出的 Excel 看起来更接近图2。
+const handleExport = async () => {
+  exporting.value = true
+
+  try {
+    const XLSX = await import('xlsx')
+    const exportRows = flatRows.value.map((row) => ({
+      编号: row.isFirstDetail ? row.displayIndex : '',
+      订单号: row.isFirstDetail ? row.sysOrderNo || '' : '',
+      日期: row.isFirstDetail ? formatDate(row.orderDate) : '',
+      仓库: row.isFirstDetail ? getWarehouseText(row) : '',
+      SKU: row.isSummary ? `合计:${row.detailCount}` : row.detail?.sku || '',
+      数量: row.isSummary ? row.qtyTotal : row.detail?.qty ?? '',
+      库位: row.isSummary ? '' : row.detail?.location || '',
+      出库日期: row.isSummary ? '' : formatDate(row.detail?.realOutDate || row.outTime),
+      类型: row.isFirstDetail ? getOutTypeText(row) : '',
+      审核人: row.isFirstDetail ? row.checkUserName || '' : '',
+      出库人: row.isFirstDetail ? row.outUserName || '' : '',
+      状态: row.isFirstDetail ? row.status || '' : '',
+      备注: row.isFirstDetail ? row.memo || '' : '',
+    }))
+
+    const worksheet = XLSX.utils.json_to_sheet(exportRows)
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, worksheet, '已出库')
+    XLSX.writeFile(workbook, `已出库_${new Date().toISOString().slice(0, 10)}.xlsx`)
+  } catch (error) {
+    console.error('导出失败:', error)
+    ElMessage.error('导出失败')
+  } finally {
+    exporting.value = false
+  }
+}
+
+// 格式化日期，兼容后端返回的 YYYY-MM-DD、带 T 的时间字符串，以及空值。
+const formatDate = (value) => {
+  if (!value) {
+    return ''
+  }
+
+  return String(value).split('T')[0].slice(0, 10)
+}
+
+// 从字典里按 value 找 label。value 可能是数字也可能是字符串，所以统一转字符串比较。
+const getDictLabel = (options, value) => {
+  const item = options.find((option) => String(option.value) === String(value))
+  return item?.label || value || ''
+}
+
+// 仓库显示优先使用后端给的名称，取不到再通过 warehouseId 到字典里翻译。
+const getWarehouseText = (row) => {
+  return row.warehouseName || row.warehouse || getDictLabel(warehouses.value, row.warehouseId)
+}
+
+// 出库类型显示优先使用后端给的名称，取不到再通过 outType 到字典里翻译。
+const getOutTypeText = (row) => {
+  return row.outTypeName || getDictLabel(outtypes.value, row.outType)
+}
+</script>
+
+<style scoped>
+.outbound-finish-page {
+  padding: 12px 20px;
+}
+
+.table-card {
+  margin-top: 10px;
+}
+
+.table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 表格做成老系统报表样式：单元格高度压紧一点，明细行更像连续清单。 */
+.finish-flat-table :deep(.el-table__cell) {
+  padding: 0;
+}
+
+.finish-flat-table :deep(.cell) {
+  min-height: 28px;
+  line-height: 28px;
+}
+
+/* 只有合计行文字标红；普通 SKU 明细保持 Element Plus 默认颜色。 */
+.summary-cell {
+  color: #f56c6c;
+  font-weight: 600;
+}
+
+/* 只给合计行淡红底色，不给 SKU 明细做隔行变色。 */
+.finish-flat-table :deep(.summary-row) {
+  background: #fff7f7;
+}
+
+.sku-link {
+  color: #409eff;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sku-link:hover {
+  color: #66b1ff;
+}
+</style>
